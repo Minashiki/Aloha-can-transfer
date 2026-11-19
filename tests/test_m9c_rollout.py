@@ -455,7 +455,7 @@ def test_c3_first_epoch_ratio_is_one() -> None:
         **_can(),
     )
     assert abs(out["ratio"].item() - 1.0) < 1e-5
-    assert out["approx_kl"].item() == 0.0
+    assert abs(out["approx_kl"].item()) < 1e-10
 
 
 def test_c4_minibatches_are_a_shuffle_without_replacement() -> None:

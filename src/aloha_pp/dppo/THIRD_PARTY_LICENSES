@@ -29,8 +29,16 @@ Files adapted into this package, and the paths they came from:
   model/diffusion/diffusion_vpg.py (forward and get_logprobs_subsample),
   called on a copy of the M6 EMA network
 - gae.py
-  util/reward_scaling.py
-  agent/finetune/train_ppo_diffusion_img_agent.py (GAE loop)
+  util/reward_scaling.py and the GAE loop in
+  agent/finetune/train_ppo_diffusion_img_agent.py.
+  A timeout bootstraps the value at the moment the episode ended,
+  and the λ chain breaks at an episode boundary.
+- buffer.py
+  Rewritten from the finalize order and the minibatch split in
+  agent/finetune/train_ppo_diffusion_img_agent.py.
+  Not a line-by-line copy.
+- augment.py
+  Integer-crop version of RandomShiftsAug. Images stay uint8.
 - schedule.py
   util/scheduler.py
 

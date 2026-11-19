@@ -79,6 +79,9 @@ class RunningRewardScaler:
         self.ret_rms.var = np.array(state["var"], dtype=np.float64)
         self.ret_rms.count = float(state["count"])
         self.ret = np.array(state["ret"], dtype=np.float64)
+        self.gamma = float(state["gamma"])
+        self.cliprew = float(state["cliprew"])
+        self.epsilon = float(state["epsilon"])
 
 
 def gae_advantages(

@@ -8,8 +8,8 @@ bilinear result is not an exact source pixel. Rounding it recovers the
 integer crop, and the crop is made of original pixels (or the replicated
 edge). The augmented image therefore stays ``uint8``.
 
-Camera 0 is drawn first, then camera 1, which is the order
-``DPPOAgent.augment_rgb`` uses. This module does not import that class.
+Camera 0 is drawn first, then camera 1, the same augmentation
+order M6 ``VisionUnet1D`` uses at training time.
 """
 
 from __future__ import annotations
