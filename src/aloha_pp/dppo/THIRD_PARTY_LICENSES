@@ -1,0 +1,64 @@
+DPPO (adapted excerpts, not imported)
+=====================================
+
+Repository: https://github.com/irom-princeton/dppo
+Commit: cc7234ad7ff39a8f32de3af903606723a16f0648
+License: MIT
+
+Files adapted into this package, and the paths they came from:
+
+- mlp.py
+  model/common/mlp.py (ResidualMLP, TwoLayerPreActivationResNetLinear)
+- critic.py
+  model/common/critic.py (CriticObs MLP head only; no ViT)
+- chain.py
+  model/diffusion/diffusion_vpg.py (p_mean_var, forward, get_logprobs_subsample)
+- ppo.py
+  model/diffusion/diffusion_ppo.py (PPODiffusion.loss; moved unchanged out of chain.py)
+- actor.py
+  model/diffusion/diffusion_vpg.py (forward and get_logprobs_subsample),
+  called on a copy of the M6 EMA network
+- gae.py
+  util/reward_scaling.py
+  agent/finetune/train_ppo_diffusion_img_agent.py (GAE loop)
+- schedule.py
+  util/scheduler.py
+
+The cosine scheduler file in DPPO carries its own MIT notice
+(Copyright (c) 2022 Naoki Katsura,
+https://github.com/katsura-jp/pytorch-cosine-annealing-with-warmup).
+That notice is kept in schedule.py. The reward scaler is the copy DPPO
+took from OpenAI Phasic Policy Gradient
+(https://github.com/openai/phasic-policy-gradient).
+
+This package does not import ``third_party/dppo``. The text below is the
+license of the DPPO revision that was adapted.
+
+What changed relative to that revision for the actor and the denoising chain
+is listed in ``tasks/M9a_delivery_r1.md``. The short version: the actor is
+the M6 ViT + UNet (8 DDIM steps, all fine-tuned), eta = 0 sampling is the M6
+sampler, and the log-probability is per element with no PPO reduction yet.
+The critic, when it is wired, reads the privileged state and frozen BC
+features instead of images, and the environment is the local C3 chunk wrapper.
+
+MIT License
+
+Copyright (c) 2024 Intelligent Robot Motion Lab
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
