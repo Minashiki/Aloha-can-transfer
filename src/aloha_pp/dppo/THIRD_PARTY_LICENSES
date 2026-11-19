@@ -8,13 +8,23 @@ License: MIT
 Files adapted into this package, and the paths they came from:
 
 - mlp.py
-  model/common/mlp.py (ResidualMLP, TwoLayerPreActivationResNetLinear)
+  model/common/mlp.py (ResidualMLP, TwoLayerPreActivationResNetLinear).
+  Each block builds its own Mish. DPPO keeps one shared ModuleDict entry.
+  Mish has no parameters. Dropout and a final LayerNorm are omitted;
+  the Can config uses neither.
 - critic.py
-  model/common/critic.py (CriticObs MLP head only; no ViT)
+  model/common/critic.py (CriticObs residual MLP). There is no ViT.
+  critic_inputs packs the 30-d privileged state and reads frozen features
+  from the base BC encode_actor_obs, not from actor_ft.
 - chain.py
   model/diffusion/diffusion_vpg.py (p_mean_var, forward, get_logprobs_subsample)
 - ppo.py
-  model/diffusion/diffusion_ppo.py (PPODiffusion.loss; moved unchanged out of chain.py)
+  model/diffusion/diffusion_ppo.py (PPODiffusion.loss).
+  The caller passes one denoising step of elementwise log-probabilities
+  and the new value. Diagnostics are detached tensors (k3 KL, clip
+  fraction, mean ratio). clip_vloss_coef defaults to None and the
+  advantage quantiles default to 0 and 1, matching Can. The total loss
+  is pg_loss + 0.5 * value_loss. There is no entropy term and no BC loss.
 - actor.py
   model/diffusion/diffusion_vpg.py (forward and get_logprobs_subsample),
   called on a copy of the M6 EMA network
@@ -34,12 +44,26 @@ took from OpenAI Phasic Policy Gradient
 This package does not import ``third_party/dppo``. The text below is the
 license of the DPPO revision that was adapted.
 
-What changed relative to that revision for the actor and the denoising chain
-is listed in ``tasks/M9a_delivery_r1.md``. The short version: the actor is
-the M6 ViT + UNet (8 DDIM steps, all fine-tuned), eta = 0 sampling is the M6
-sampler, and the log-probability is per element with no PPO reduction yet.
-The critic, when it is wired, reads the privileged state and frozen BC
-features instead of images, and the environment is the local C3 chunk wrapper.
+Differences from that revision:
+
+- The actor is the M6 ViT + SpatialEmb + UNet1D. All 8 DDIM steps are
+  fine-tuned. The Can config fine-tunes a VisionDiffusionMLP for 5 steps.
+- Eta = 0 sampling is DiffusionPolicy.sample (M6 flags, unnormalization,
+  quaternion finalize). Eta = 1 follows VPGDiffusion: x0 is clipped to
+  [-1, 1], the initial noise is left as drawn, later noise is clipped to
+  [-3, 3], and the sampling standard deviation is at least 0.1.
+- The Gaussian log-probability is per element, with std at least 0.1.
+  PPODiffusion.loss then clamps each element to [-5, 2], keeps the first
+  reward_horizon action steps (8), and averages those 8 by 8 elements.
+  That reduction lives in ppo.py.
+- The environment is the local C3 chunk wrapper.
+- The critic reads the 30-d privileged state and the frozen base-BC
+  feature. The trunk is ResidualMLP [302, 256, 256, 256, 1], Mish, no
+  LayerNorm, Identity output: the Can critic MLP, without its ViT.
+- Eta is fixed. The official entropy term is -eta.mean() from p_mean_var
+  and is multiplied by ent_coef, which Can leaves at 0. This package does
+  not build that term. use_bc_loss stays off, so there is no BC penalty.
+  Value clipping is implemented and defaults to off, as in Can.
 
 MIT License
 
