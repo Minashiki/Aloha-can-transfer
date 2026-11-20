@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -539,6 +540,29 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
                     ), replay if cfg.get("save_replay") else None)
                     timing["checkpoint_s"] += time.perf_counter() - t_mark
                     timing["n_checkpoints"] += 1
+                # Off when the key is missing or null. M7B_SNAPSHOT_MIN_VAL_SUCCESS
+                # overrides the key for a smoke run; unset leaves the key in charge.
+                # An existing file is kept, so a resume does not overwrite or delete it.
+                snap_min = cfg.get("snapshot_min_val_success", None)
+                snap_env = os.environ.get("M7B_SNAPSHOT_MIN_VAL_SUCCESS")
+                if snap_env not in (None, ""):
+                    snap_min = int(snap_env)
+                if snap_min is not None and int(merged_success) >= int(snap_min):
+                    snap_path = out_dir / "snapshots" / f"ckpt_val_step{int(env_steps):08d}.pt"
+                    if snap_path.is_file():
+                        print(f"snapshot exists, left unchanged {snap_path.name}", flush=True)
+                    else:
+                        t_mark = time.perf_counter()
+                        _save(snap_path, actor, agent, cfg, _extra(
+                            cfg, policy, actor, env_steps, vec_steps, episodes_done, episode_successes,
+                            best_val, best_val_step, stream, warmup_rng,
+                        ), None)
+                        timing["checkpoint_s"] += time.perf_counter() - t_mark
+                        timing["n_checkpoints"] += 1
+                        print(
+                            f"snapshot {snap_path.name} val success {int(merged_success)}/{n_val}",
+                            flush=True,
+                        )
                 last_val_at = int(env_steps)
             if int(cfg["save_every"]) > 0 and env_steps % int(cfg["save_every"]) < n_envs:
                 t_mark = time.perf_counter()
