@@ -41,6 +41,21 @@ Files adapted into this package, and the paths they came from:
   Integer-crop version of RandomShiftsAug. Images stay uint8.
 - schedule.py
   util/scheduler.py
+- update.py
+  The PPO iteration loop in
+  agent/finetune/train_ppo_diffusion_img_agent.py (one finalized
+  rollout, gradient accumulation, critic warmup, target-KL stop,
+  cosine scheduler step). Not a line-by-line copy. An incomplete
+  accumulation group at the end of an epoch is stepped and cleared.
+  The total loss is the tensor returned by ppo.py; advantage
+  normalization and the denoising discount stay inside that loss.
+- collect.py
+  Iteration reset from the same training agent (reset_at_iteration).
+  The buffer stores the normalized denoising chain. Not a line-by-line copy.
+- validate.py
+  Eta = 0 rollouts with one seeded normal draw per chunk, matching this
+  repo's bc_seeded stream. Counted episodes and the video episode are
+  separate environments. Not a line-by-line copy.
 
 The cosine scheduler file in DPPO carries its own MIT notice
 (Copyright (c) 2022 Naoki Katsura,
