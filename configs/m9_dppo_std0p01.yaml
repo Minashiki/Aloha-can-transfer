@@ -1,0 +1,152 @@
+# 来源：tasks/M9std_dispatch.md 扫描 outputs/m9/diag/std/summary.json。S48 成功数 0.03=3/48，0.02=8/48，0.015=18/48，0.01=28/48。取成功数 ≥ 24/48 的最大取值 0.01。
+# M9 DPPO fine-tune of the M6 Can policy.
+# Each value is marked 与官方相同 or 本项目.
+# Official reference: third_party/dppo
+# cfg/robomimic/finetune/can/ft_ppo_diffusion_mlp_img.yaml
+# commit cc7234ad7ff39a8f32de3af903606723a16f0648.
+# n_train_itr may be reduced after the S4 budget check (design §4.3).
+# Only the iteration count is allowed to shrink. Epochs, batch, and the
+# network stay as written here.
+
+# Frozen M6 EMA weights. 本项目.
+bc_checkpoint: outputs/m6/train/ckpt_last.pt
+
+# Generator and network init. Episode seeds are separate. 本项目 (official seed is 42).
+seed: 0
+# 本项目. Official is cuda:0.
+device: cuda
+
+# Action chunk. Must match the loaded M6 policy. 本项目.
+# Official Can predicts 4 steps and executes 4. This repo predicts 16 and executes 8.
+n_obs_steps: 2
+pred_horizon: 16
+exec_horizon: 8
+action_dim: 8
+# M6 DDIM depth. 本项目. Official denoising_steps is 100 and ft_denoising_steps is 5.
+ddim_steps: 8
+# All 8 DDIM steps are fine-tuned. 本项目 (step count). 与官方相同 in the sense that every DDIM step is fine-tuned.
+ft_denoising_steps: 8
+
+# Train-time DDIM noise scale. 与官方相同 (EtaFixed base_eta 1, learn_eta false).
+eta: 1.0
+# Validation and evaluation. 与官方相同 (deterministic sampling).
+eta_eval: 0.0
+# 与官方相同.
+min_sampling_denoising_std: 0.01
+min_logprob_denoising_std: 0.01
+randn_clip_value: 3.0
+
+# Parallel environments. 本项目. Official n_envs is 50.
+# S4 measured 16 envs at 76.4 transitions/s versus 8 envs at 54.2, and the
+# full-iteration peak RSS was 21.2GB, under the 24GB line, so 16 is selected.
+n_envs: 16
+# RL steps per environment per iteration. 本项目. Official n_steps is 300.
+# 16 * 938 = 15008 transitions, the same per-iteration count as official 50 * 300.
+n_steps: 938
+# ceil(2e6 / 15008) = 134. 本项目. Official n_train_itr is 151.
+# S4 extrapolates 134 iterations to 13.5h, inside 24h, so the count is not reduced.
+n_train_itr: 134
+# Target transition budget before the integer-iteration rounding. 本项目. 134 iterations is 2_011_072 transitions.
+total_transitions: 2000000
+
+# Discount per RL step and GAE lambda. 与官方相同.
+gamma: 0.999
+gae_lambda: 0.95
+# Denoising-step advantage discount, applied inside ppo_surrogate. 与官方相同.
+gamma_denoising: 0.99
+
+# PPO clip schedule inside ppo_surrogate. 与官方相同.
+clip_ploss_coef: 0.01
+clip_ploss_coef_base: 0.001
+clip_ploss_coef_rate: 3.0
+# 与官方相同.
+norm_adv: true
+clip_advantage_lower_quantile: 0.0
+clip_advantage_upper_quantile: 1.0
+# null disables value clipping. 与官方相同 (Can leaves clip_vloss_coef unset).
+clip_vloss_coef: null
+
+# 与官方相同.
+target_kl: 1.0
+update_epochs: 10
+batch_size: 500
+grad_accumulate: 15
+# Chunk size for old log-probabilities and value targets. 与官方相同.
+logprob_batch_size: 500
+
+# AdamW. 与官方相同. Can sets no max_grad_norm, so gradients are not clipped.
+actor_lr: 5.0e-5
+critic_lr: 1.0e-3
+actor_weight_decay: 0.0
+critic_weight_decay: 0.0
+max_grad_norm: null
+
+# First iterations update only the critic. 与官方相同.
+n_critic_warmup_itr: 2
+
+# Applied once inside ppo_surrogate. 与官方相同.
+vf_coef: 0.5
+# Can leaves this at the code default of 0. The entropy term is not built. 与官方相同.
+ent_coef: 0.0
+# 与官方相同.
+use_bc_loss: false
+
+# Running reward scaler. 与官方相同.
+reward_scale_running: true
+reward_scale_const: 1.0
+# Defaults of the official RunningRewardScaler. 与官方相同.
+reward_scale_gamma: 0.99
+reward_scale_clip: 10.0
+
+# Random shift on the stored images at finalize. 与官方相同 (augment: true).
+augment: true
+# Crop margin in pixels. 本项目 (same pad as M6). Official Vit augment flag on the actor is false;
+# the train.augment flag still shifts observations in the PPO image agent.
+shift_pad: 4
+
+# Executed action steps kept in the log-probability average. 本项目 (equals exec_horizon).
+# Official averages act_steps, which is 4 on Can.
+reward_horizon: 8
+
+# Sparse task reward. 本项目. Success is 1 and terminates. Other steps are 0.
+# A 25 s timeout is a truncation and still bootstraps. Shaped stage rewards stay off.
+success_reward: 1.0
+timeout_s: 25.0
+shaped_reward: false
+# Stage bonuses exist so the C3 wrapper has the same fields as M7. They are not paid.
+# 本项目. The four numbers are the M7 placeholders, not the official DPPO reward.
+staged_reward:
+  enabled: false
+  both_contact: 0.1
+  lifted: 0.2
+  above_cell: 0.3
+  released_in_cell: 0.4
+
+# Validation video. 本项目, same limits as M7. The counted 16 episodes are not recorded.
+video_fps: 10
+video_max_mb: 2.0
+
+# Critic trunk. MLP widths match the official critic MLP. 与官方相同 for [256, 256, 256].
+# Inputs are this project's privileged state and frozen BC feature, not a ViT. 本项目.
+priv_dim: 30
+feat_dim: 272
+critic_hidden: [256, 256, 256]
+
+# CosineAnnealingWarmupRestarts. first_cycle_steps equals n_train_itr.
+# min_lr equals the base lr, so the rate is constant. The scheduler still steps.
+# 与官方相同.
+lr_scheduler: cosine
+lr_warmup_steps: 10
+
+# Seeds. 本项目, same split as M7. Train, val, and eval are disjoint.
+train_seed_start: 10000
+val_seed_start: 20000
+n_val_episodes: 16
+# One extra episode recorded on its own environment. Not added to the success count.
+val_video_seed: 20000
+eval_seed_start: 0
+eval_seed_count: 50
+
+# Replace ckpt_best only when the validation success count is strictly greater.
+# ckpt_last is written every iteration. 本项目 (same rule as M7).
+checkpoint_select: best_val
