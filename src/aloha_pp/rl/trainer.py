@@ -16,6 +16,7 @@ from aloha_pp.policy.rollout import write_video
 from aloha_pp.rl.checkpoint import load_training, save_training, sha256_file
 from aloha_pp.rl.noise import clip_standard_normal
 from aloha_pp.rl.replay import Replay
+from aloha_pp.rl.sac import sac_step
 from aloha_pp.rl.spec import (
     assert_seed_ranges,
     eval_seed_set,
@@ -268,6 +269,12 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
     init_steps = int(cfg["init_rollout_steps"])
     batch = int(cfg["sac"]["batch_size"])
     utd = int(cfg["sac"]["utd"])
+    # 0, or a missing key, keeps the historical full update and the historical
+    # checkpoint extra. A positive count freezes the actor and alpha for that
+    # many gradient steps, then resumes a full update.
+    critic_warmup_updates = int(cfg["sac"].get("critic_warmup_updates", 0) or 0)
+    if critic_warmup_updates < 0:
+        raise ValueError(f"sac.critic_warmup_updates must be >= 0, got {critic_warmup_updates}")
     val_every = int(cfg["val_every"])
     n_val = int(cfg["n_val_episodes"])
     evaluation = eval_seed_set(int(cfg["eval_seed_start"]), int(cfg["eval_seed_count"]))
@@ -289,6 +296,10 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
     episode_successes = 0
     best_val = -1.0
     best_val_step = -1
+    # Gradient updates actually executed. Persisted only while critic warmup
+    # is on. A legacy checkpoint has no field: treat the warmup as already over
+    # so a resume does not freeze the actor again.
+    n_grad_updates = 0
     if resumed is not None:
         env_steps = int(resumed["env_steps"])
         vec_steps = int(resumed["vec_steps"])
@@ -298,6 +309,15 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
         best_val_step = int(resumed.get("best_val_step", -1))
         stream.next = int(resumed["seed_stream_next"])
         warmup_rng.bit_generator.state = resumed["warmup_rng"]
+        if critic_warmup_updates > 0:
+            if "n_updates" in resumed:
+                n_grad_updates = int(resumed["n_updates"])
+            else:
+                n_grad_updates = int(critic_warmup_updates)
+            print(
+                f"critic warmup updates done {n_grad_updates} of {critic_warmup_updates}",
+                flush=True,
+            )
         print(
             f"resumed env_steps {env_steps} vec_steps {vec_steps} replay_will_load {cfg.get('save_replay')}",
             flush=True,
@@ -321,6 +341,17 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
     scale = float(cfg["noise_scale"])
     rate_base = int(env_steps)
     started = time.perf_counter()
+
+    def _current_extra():
+        # Omit the key when warmup is off so the checkpoint matches the
+        # historical extra. Zero is stored when warmup is on and no update
+        # has run yet, which is distinct from a legacy file that lacks the key.
+        counted = n_grad_updates if critic_warmup_updates > 0 else None
+        return _extra(
+            cfg, policy, actor, env_steps, vec_steps, episodes_done, episode_successes,
+            best_val, best_val_step, stream, warmup_rng, n_updates=counted,
+        )
+
     try:
         seeds = stream.take(n_envs)
         state = vec.reset(seeds)
@@ -418,9 +449,20 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
                 timing["learn_vec_steps"] += 1
                 _sync_device(device)
                 t_mark = time.perf_counter()
-                for _ in range(utd):
-                    stats = agent.update(replay.sample(batch, device))
-                    timing["n_updates"] += 1
+                if critic_warmup_updates <= 0:
+                    for _ in range(utd):
+                        stats = agent.update(replay.sample(batch, device))
+                        timing["n_updates"] += 1
+                else:
+                    for _ in range(utd):
+                        stats = sac_step(
+                            agent,
+                            replay.sample(batch, device),
+                            updates_done=n_grad_updates,
+                            warmup_updates=critic_warmup_updates,
+                        )
+                        n_grad_updates += 1
+                        timing["n_updates"] += 1
                 _sync_device(device)
                 timing["update_s"] += time.perf_counter() - t_mark
                 if stats is not None and not math.isfinite(stats["critic_loss"]):
@@ -448,14 +490,19 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
                     "target_q_max": _health(stats, "target_q_max"),
                     "actor_abs_mean": _health(stats, "actor_abs_mean"),
                 }
+                if critic_warmup_updates > 0:
+                    record["critic_warmup"] = n_grad_updates < critic_warmup_updates
                 _log(log_path, record)
+                warmup_note = ""
+                if "critic_warmup" in record:
+                    warmup_note = f" critic_warmup {record['critic_warmup']}"
                 print(
                     f"steps {env_steps} replay {replay.size} episodes {episodes_done} "
                     f"successes {episode_successes} steps/s {record['steps_per_s']:.2f} "
                     f"critic {record['critic_loss']} actor {record['actor_loss']} alpha {record['alpha']} "
                     f"logp_mean {record['logp_mean']} q_mean {record['q_mean']} q_max {record['q_max']} "
                     f"target_q_mean {record['target_q_mean']} target_q_max {record['target_q_max']} "
-                    f"actor_abs_mean {record['actor_abs_mean']}",
+                    f"actor_abs_mean {record['actor_abs_mean']}{warmup_note}",
                     flush=True,
                 )
             end_val = bool(cfg.get("val_at_end", True)) and env_steps >= total
@@ -539,10 +586,7 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
                     best_val = rate
                     best_val_step = int(env_steps)
                     t_mark = time.perf_counter()
-                    _save(out_dir / "ckpt_best.pt", actor, agent, cfg, _extra(
-                        cfg, policy, actor, env_steps, vec_steps, episodes_done, episode_successes,
-                        best_val, best_val_step, stream, warmup_rng,
-                    ), replay if cfg.get("save_replay") else None)
+                    _save(out_dir / "ckpt_best.pt", actor, agent, cfg, _current_extra(), replay if cfg.get("save_replay") else None)
                     timing["checkpoint_s"] += time.perf_counter() - t_mark
                     timing["n_checkpoints"] += 1
                 if keep_for_selection:
@@ -559,10 +603,7 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
                             print(f"snapshot exists, left unchanged {snap_path.name}", flush=True)
                         else:
                             t_mark = time.perf_counter()
-                            snap_extra = _extra(
-                                cfg, policy, actor, env_steps, vec_steps, episodes_done, episode_successes,
-                                best_val, best_val_step, stream, warmup_rng,
-                            )
+                            snap_extra = _current_extra()
                             # Default false keeps the full checkpoint call. The keyword
                             # is passed only when the switch is on, so older callers of
                             # _save stay on the six-argument form.
@@ -585,16 +626,10 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
                 last_val_at = int(env_steps)
             if int(cfg["save_every"]) > 0 and env_steps % int(cfg["save_every"]) < n_envs:
                 t_mark = time.perf_counter()
-                _save(out_dir / "ckpt_last.pt", actor, agent, cfg, _extra(
-                    cfg, policy, actor, env_steps, vec_steps, episodes_done, episode_successes,
-                    best_val, best_val_step, stream, warmup_rng,
-                ), replay if cfg.get("save_replay") else None)
+                _save(out_dir / "ckpt_last.pt", actor, agent, cfg, _current_extra(), replay if cfg.get("save_replay") else None)
                 timing["checkpoint_s"] += time.perf_counter() - t_mark
                 timing["n_checkpoints"] += 1
-        extra = _extra(
-            cfg, policy, actor, env_steps, vec_steps, episodes_done, episode_successes,
-            best_val, best_val_step, stream, warmup_rng,
-        )
+        extra = _current_extra()
         t_mark = time.perf_counter()
         _save(out_dir / "ckpt_last.pt", actor, agent, cfg, extra, replay if cfg.get("save_replay") else None)
         timing["checkpoint_s"] += time.perf_counter() - t_mark
@@ -638,8 +673,11 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
             video_vec.close()
 
 
-def _extra(cfg, policy, actor, env_steps, vec_steps, episodes, successes, best_val, best_val_step, stream, warmup_rng) -> dict:
-    return {
+def _extra(
+    cfg, policy, actor, env_steps, vec_steps, episodes, successes, best_val, best_val_step, stream, warmup_rng,
+    n_updates: int | None = None,
+) -> dict:
+    payload = {
         "feat_dim": int(actor.feat_dim),
         "priv_dim": int(privileged_dim()),
         "action_dim": int(actor.action_dim),
@@ -655,6 +693,9 @@ def _extra(cfg, policy, actor, env_steps, vec_steps, episodes, successes, best_v
         "seed_stream_next": int(stream.next),
         "warmup_rng": warmup_rng.bit_generator.state,
     }
+    if n_updates is not None:
+        payload["n_updates"] = int(n_updates)
+    return payload
 
 
 def load_resumed(path: Path, device, bc_hash: str):

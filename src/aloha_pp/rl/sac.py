@@ -111,3 +111,48 @@ class SAC:
             "target_q_max": float(target_q.max()),
             "actor_abs_mean": float(deterministic.abs().mean()),
         }
+
+    def update_critic_only(self, batch: dict[str, torch.Tensor]) -> dict[str, float | None]:
+        """Critic step and target Polyak update. Actor weights and alpha stay put.
+
+        Actor and temperature losses are not computed. The Bellman target still
+        samples the frozen actor under ``no_grad``, matching ``update``. Actor
+        and alpha fields in the returned stats are ``None``.
+        """
+        reward = batch["reward"]
+        terminated = batch["terminated"]
+        with torch.no_grad():
+            next_action, next_logp = self.actor.sample(batch["next_feat"])
+            next_q = self.target.min_q(batch["next_priv"], batch["next_feat"], next_action)
+            next_q = next_q - self.alpha.detach() * next_logp
+            backup = td_target(reward, terminated, self.gamma, next_q)
+
+        q1, q2 = self.critic(batch["priv"], batch["feat"], batch["action"])
+        critic_loss = torch.nn.functional.mse_loss(q1, backup) + torch.nn.functional.mse_loss(q2, backup)
+        self.critic_opt.zero_grad(set_to_none=True)
+        critic_loss.backward()
+        self.critic_opt.step()
+
+        soft_update(self.critic, self.target, self.tau)
+        with torch.no_grad():
+            q_all = torch.cat([q1, q2], dim=0)
+            target_q = backup.detach()
+        return {
+            "critic_loss": float(critic_loss.detach()),
+            "actor_loss": None,
+            "alpha_loss": None,
+            "alpha": float(self.alpha.detach()),
+            "logp_mean": None,
+            "q_mean": float(q_all.mean()),
+            "q_max": float(q_all.max()),
+            "target_q_mean": float(target_q.mean()),
+            "target_q_max": float(target_q.max()),
+            "actor_abs_mean": None,
+        }
+
+
+def sac_step(agent: SAC, batch: dict[str, torch.Tensor], *, updates_done: int, warmup_updates: int) -> dict[str, float | None]:
+    """One gradient update. ``warmup_updates == 0`` calls ``SAC.update`` unchanged."""
+    if int(warmup_updates) > 0 and int(updates_done) < int(warmup_updates):
+        return agent.update_critic_only(batch)
+    return agent.update(batch)

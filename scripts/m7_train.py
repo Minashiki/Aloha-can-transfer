@@ -69,6 +69,9 @@ def _apply(cfg: dict, args: argparse.Namespace) -> dict:
         cfg["sac"]["batch_size"] = int(args.batch_size)
     if args.utd is not None:
         cfg["sac"]["utd"] = int(args.utd)
+    # Missing on namespaces built by older callers. None leaves the yaml value.
+    if getattr(args, "critic_warmup_updates", None) is not None:
+        cfg["sac"]["critic_warmup_updates"] = int(args.critic_warmup_updates)
     if args.no_val_at_end:
         cfg["val_at_end"] = False
     if args.seed is not None:
@@ -90,6 +93,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--utd", type=int, default=None)
+    parser.add_argument(
+        "--critic-warmup-updates",
+        type=int,
+        default=None,
+        help="Override sac.critic_warmup_updates. Omit to keep the config value.",
+    )
     parser.add_argument("--no-val-at-end", action="store_true")
     parser.add_argument("--live-viewer", action="store_true")
     parser.add_argument("--device", default=None)
