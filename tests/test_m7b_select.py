@@ -417,6 +417,9 @@ def _call_main(monkeypatch, train: Path, out: Path, seeds: str) -> None:
             str(train),
             "--seeds",
             seeds,
+            # Default 16 would drop this fixture's 15/16 snapshot.
+            "--min-train-val",
+            "0",
             "--out",
             str(out),
             "--bc-checkpoint",

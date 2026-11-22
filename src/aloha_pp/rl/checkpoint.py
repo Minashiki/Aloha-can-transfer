@@ -51,14 +51,30 @@ def build_models(feat_dim: int, action_dim: int, cfg: dict, device: torch.device
         gamma=float(sac_cfg["discount"]),
         tau=float(sac_cfg["tau"]),
         target_entropy=float(sac_cfg["target_entropy"]),
+        init_alpha=float(sac_cfg.get("init_alpha", 1.0)),
     )
     return actor, agent
 
 
-def save_training(path: Path, *, actor, agent, cfg: dict, extra: dict) -> None:
+def save_training(path: Path, *, actor, agent, cfg: dict, extra: dict, actor_only: bool = False) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     stamp = git_stamp()
+    if actor_only:
+        # Eval and selection only reload the actor. Leave critic, target,
+        # optimizers, log_alpha, and rng out so the file stays small.
+        torch.save(
+            {
+                "actor": actor.state_dict(),
+                "config": cfg,
+                "git_commit": stamp["git_commit"],
+                "git_dirty": stamp["git_dirty"],
+                **extra,
+                "actor_only": True,
+            },
+            path,
+        )
+        return
     torch.save(
         {
             "actor": actor.state_dict(),
@@ -113,7 +129,8 @@ def load_actor(path: Path, device: torch.device | str) -> tuple[SquashedGaussian
 
 # Compared on resume. n_envs is allowed to change. total_env_steps, val_every,
 # and save_replay are not in this set: the run length and the replay file are
-# operational, not the algorithm.
+# operational, not the algorithm. init_alpha is not compared either: resume
+# restores log_alpha from the checkpoint.
 _RESUME_KEYS = (
     "noise_scale",
     "seed",
@@ -169,7 +186,15 @@ def assert_resume_config(saved: dict, current: dict) -> None:
 
 
 def load_training(path: Path, device: torch.device | str) -> tuple[SquashedGaussianActor, SAC, dict]:
-    blob = torch.load(Path(path), map_location=device, weights_only=False)
+    path = Path(path)
+    blob = torch.load(path, map_location=device, weights_only=False)
+    if blob.get("actor_only") or "critic" not in blob or "log_alpha" not in blob:
+        raise SystemExit(
+            "resume refused: "
+            f"{path} is an actor-only snapshot and has no critic, target, "
+            "optimizers, or temperature. Load it with "
+            "scripts/m7_eval.py --actor-checkpoint or scripts/m7_select.py, not --resume."
+        )
     cfg = blob["config"]
     actor, agent = build_models(int(blob["feat_dim"]), int(blob["action_dim"]), cfg, torch.device(device))
     actor.load_state_dict(blob["actor"])

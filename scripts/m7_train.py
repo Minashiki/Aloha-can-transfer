@@ -71,6 +71,8 @@ def _apply(cfg: dict, args: argparse.Namespace) -> dict:
         cfg["sac"]["utd"] = int(args.utd)
     if args.no_val_at_end:
         cfg["val_at_end"] = False
+    if args.seed is not None:
+        cfg["seed"] = int(args.seed)
     return cfg
 
 
@@ -85,6 +87,7 @@ def main() -> None:
     parser.add_argument("--init-rollout-steps", type=int, default=None)
     parser.add_argument("--val-every", type=int, default=None)
     parser.add_argument("--n-val-episodes", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--utd", type=int, default=None)
     parser.add_argument("--no-val-at-end", action="store_true")

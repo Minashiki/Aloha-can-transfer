@@ -251,8 +251,8 @@ def benchmark_updates(agent, replay: Replay, batch: int, n_updates: int, device)
     return {"n_updates": int(n_updates), "seconds": elapsed, "update_s": elapsed / float(n_updates), "batch": int(batch)}
 
 
-def _save(path: Path, policy_actor, agent, cfg, extra, replay: Replay | None) -> None:
-    save_training(path, actor=policy_actor, agent=agent, cfg=cfg, extra=extra)
+def _save(path: Path, policy_actor, agent, cfg, extra, replay: Replay | None, *, actor_only: bool = False) -> None:
+    save_training(path, actor=policy_actor, agent=agent, cfg=cfg, extra=extra, actor_only=actor_only)
     if replay is not None:
         replay.save(path.with_name("replay.pt"))
 
@@ -530,7 +530,12 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
                     flush=True,
                 )
                 rate = float(val_record["success_rate"])
-                if rate > best_val:
+                # Default false. When set, a validation whose vec_steps counter is
+                # still below init_rollout_steps is logged and then ignored for
+                # best_val, ckpt_best, and snapshots.
+                during_warmup = int(vec_steps) < int(init_steps)
+                keep_for_selection = not (bool(cfg.get("select_after_warmup", False)) and during_warmup)
+                if keep_for_selection and rate > best_val:
                     best_val = rate
                     best_val_step = int(env_steps)
                     t_mark = time.perf_counter()
@@ -540,29 +545,43 @@ def train(cfg: dict, *, policy, actor, agent, out_dir: Path, device, live_viewer
                     ), replay if cfg.get("save_replay") else None)
                     timing["checkpoint_s"] += time.perf_counter() - t_mark
                     timing["n_checkpoints"] += 1
-                # Off when the key is missing or null. M7B_SNAPSHOT_MIN_VAL_SUCCESS
-                # overrides the key for a smoke run; unset leaves the key in charge.
-                # An existing file is kept, so a resume does not overwrite or delete it.
-                snap_min = cfg.get("snapshot_min_val_success", None)
-                snap_env = os.environ.get("M7B_SNAPSHOT_MIN_VAL_SUCCESS")
-                if snap_env not in (None, ""):
-                    snap_min = int(snap_env)
-                if snap_min is not None and int(merged_success) >= int(snap_min):
-                    snap_path = out_dir / "snapshots" / f"ckpt_val_step{int(env_steps):08d}.pt"
-                    if snap_path.is_file():
-                        print(f"snapshot exists, left unchanged {snap_path.name}", flush=True)
-                    else:
-                        t_mark = time.perf_counter()
-                        _save(snap_path, actor, agent, cfg, _extra(
-                            cfg, policy, actor, env_steps, vec_steps, episodes_done, episode_successes,
-                            best_val, best_val_step, stream, warmup_rng,
-                        ), None)
-                        timing["checkpoint_s"] += time.perf_counter() - t_mark
-                        timing["n_checkpoints"] += 1
-                        print(
-                            f"snapshot {snap_path.name} val success {int(merged_success)}/{n_val}",
-                            flush=True,
-                        )
+                if keep_for_selection:
+                    # Off when the key is missing or null. M7B_SNAPSHOT_MIN_VAL_SUCCESS
+                    # overrides the key for a smoke run; unset leaves the key in charge.
+                    # An existing file is kept, so a resume does not overwrite or delete it.
+                    snap_min = cfg.get("snapshot_min_val_success", None)
+                    snap_env = os.environ.get("M7B_SNAPSHOT_MIN_VAL_SUCCESS")
+                    if snap_env not in (None, ""):
+                        snap_min = int(snap_env)
+                    if snap_min is not None and int(merged_success) >= int(snap_min):
+                        snap_path = out_dir / "snapshots" / f"ckpt_val_step{int(env_steps):08d}.pt"
+                        if snap_path.is_file():
+                            print(f"snapshot exists, left unchanged {snap_path.name}", flush=True)
+                        else:
+                            t_mark = time.perf_counter()
+                            snap_extra = _extra(
+                                cfg, policy, actor, env_steps, vec_steps, episodes_done, episode_successes,
+                                best_val, best_val_step, stream, warmup_rng,
+                            )
+                            # Default false keeps the full checkpoint call. The keyword
+                            # is passed only when the switch is on, so older callers of
+                            # _save stay on the six-argument form.
+                            if bool(cfg.get("snapshot_actor_only", False)):
+                                _save(snap_path, actor, agent, cfg, snap_extra, None, actor_only=True)
+                            else:
+                                _save(snap_path, actor, agent, cfg, snap_extra, None)
+                            timing["checkpoint_s"] += time.perf_counter() - t_mark
+                            timing["n_checkpoints"] += 1
+                            print(
+                                f"snapshot {snap_path.name} val success {int(merged_success)}/{n_val}",
+                                flush=True,
+                            )
+                else:
+                    print(
+                        f"warmup validation at env step {env_steps} is logged and "
+                        "left out of best_val and snapshots",
+                        flush=True,
+                    )
                 last_val_at = int(env_steps)
             if int(cfg["save_every"]) > 0 and env_steps % int(cfg["save_every"]) < n_envs:
                 t_mark = time.perf_counter()

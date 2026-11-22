@@ -9,6 +9,7 @@ sets (0), not ``-action_dim``.
 from __future__ import annotations
 
 import copy
+import math
 
 import torch
 from torch import nn
@@ -39,6 +40,7 @@ class SAC:
         gamma: float,
         tau: float,
         target_entropy: float,
+        init_alpha: float = 1.0,
     ) -> None:
         self.actor = actor
         self.critic = critic
@@ -48,7 +50,16 @@ class SAC:
         self.gamma = float(gamma)
         self.tau = float(tau)
         self.target_entropy = float(target_entropy)
-        self.log_alpha = nn.Parameter(torch.zeros((), device=next(actor.parameters()).device))
+        # init_alpha 1 keeps the historical zero. log(1) is not used, so the
+        # parameter bits stay identical to torch.zeros(()).
+        device = next(actor.parameters()).device
+        if float(init_alpha) == 1.0:
+            log_alpha = torch.zeros((), device=device)
+        else:
+            if not math.isfinite(float(init_alpha)) or float(init_alpha) <= 0.0:
+                raise ValueError(f"init_alpha must be finite and positive, got {init_alpha}")
+            log_alpha = torch.tensor(math.log(float(init_alpha)), dtype=torch.float32, device=device)
+        self.log_alpha = nn.Parameter(log_alpha)
         self.actor_opt = torch.optim.Adam(self.actor.parameters(), lr=float(lr))
         self.critic_opt = torch.optim.Adam(self.critic.parameters(), lr=float(lr))
         self.alpha_opt = torch.optim.Adam([self.log_alpha], lr=float(lr))

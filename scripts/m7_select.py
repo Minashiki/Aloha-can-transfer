@@ -222,11 +222,50 @@ def _reason(winner: dict) -> str:
     )
 
 
+def filter_snapshots_by_train_val(
+    snapshots: list[tuple[int, Path]],
+    validations: dict[int, dict],
+    min_train_val: int,
+) -> tuple[list[tuple[int, Path]], list[tuple[int, str]]]:
+    """Keep snapshots whose training validation successes meet ``min_train_val``.
+
+    The second value lists every considered snapshot as ``(env_steps, label)``,
+    where ``label`` is ``n_success/n`` or ``no val record``.
+    """
+    kept: list[tuple[int, Path]] = []
+    described: list[tuple[int, str]] = []
+    for env_steps, path in snapshots:
+        record = validations.get(int(env_steps))
+        if record is None:
+            described.append((int(env_steps), "no val record"))
+            continue
+        n_success = int(record["n_success"])
+        described.append((int(env_steps), f"{n_success}/{int(record['n'])}"))
+        if n_success >= int(min_train_val):
+            kept.append((int(env_steps), path))
+    return kept, described
+
+
+def raise_if_no_train_val_candidate(min_train_val: int, described: list[tuple[int, str]]) -> None:
+    """Exit when no snapshot reached the training-validation bar."""
+    counts = Counter(label for _step, label in described)
+    lines = [
+        f"no snapshots with train validation successes >= {int(min_train_val)}",
+        "train validation success counts:",
+    ]
+    for env_steps, label in described:
+        lines.append(f"  env_steps {env_steps}: {label}")
+    summary = ", ".join(f"{label} x{counts[label]}" for label in sorted(counts))
+    lines.append(f"distribution: {summary}")
+    raise SystemExit("\n".join(lines))
+
+
 def build_select_payload(
     ranked: list[dict],
     *,
     seeds: list[int],
     val_seeds: set[int],
+    min_train_val: int = 16,
 ) -> dict:
     if not ranked:
         raise SystemExit("no snapshot results to rank")
@@ -248,6 +287,7 @@ def build_select_payload(
         "eval_seeds_used_for_selection": False,
         "val_seeds": sorted(int(seed) for seed in val_seeds),
         "selection_seeds": [int(seed) for seed in seeds],
+        "min_train_val": int(min_train_val),
         "rule": RULE,
         "compare_label": compare_label(name),
         "ranking": ranked,
@@ -333,6 +373,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--train-dir", required=True)
     parser.add_argument("--seeds", default="900000-900049")
+    parser.add_argument("--min-train-val", type=int, default=16)
     parser.add_argument("--out", required=True)
     parser.add_argument("--bc-checkpoint", default="outputs/m6/train/ckpt_last.pt")
     parser.add_argument("--device", default=None)
@@ -347,6 +388,11 @@ def main() -> None:
     val_seeds = val_seeds_from_config(run_cfg)
     episode_seeds, validations = read_train_log(train_dir / "train_log.jsonl")
     assert_selection_seeds(seeds, val_seeds=val_seeds, episode_seeds=episode_seeds)
+    min_train_val = int(args.min_train_val)
+    eligible, described = filter_snapshots_by_train_val(snapshots, validations, min_train_val)
+    if not eligible:
+        raise_if_no_train_val_candidate(min_train_val, described)
+    snapshots = eligible
     pending = []
     for env_steps, path in snapshots:
         step_dir = out / f"step{env_steps}"
@@ -377,6 +423,7 @@ def main() -> None:
         rank_candidates(_rows_from_disk(snapshots, out, validations)),
         seeds=seeds,
         val_seeds=val_seeds,
+        min_train_val=min_train_val,
     )
     write_selection(out, payload)
     print(
