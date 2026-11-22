@@ -52,6 +52,7 @@ def build_models(feat_dim: int, action_dim: int, cfg: dict, device: torch.device
         tau=float(sac_cfg["tau"]),
         target_entropy=float(sac_cfg["target_entropy"]),
         init_alpha=float(sac_cfg.get("init_alpha", 1.0)),
+        backup_entropy=bool(sac_cfg.get("backup_entropy", True)),
     )
     return actor, agent
 
@@ -130,7 +131,11 @@ def load_actor(path: Path, device: torch.device | str) -> tuple[SquashedGaussian
 # Compared on resume. n_envs is allowed to change. total_env_steps, val_every,
 # and save_replay are not in this set: the run length and the replay file are
 # operational, not the algorithm. init_alpha is not compared either: resume
-# restores log_alpha from the checkpoint.
+# restores log_alpha from the checkpoint. backup_entropy is compared: it
+# changes the critic target, so continuing one checkpoint under the other
+# setting would mix two learning problems. A missing key is the historical
+# default, true. Treating the hole as None would refuse an old checkpoint
+# against an explicit true.
 _RESUME_KEYS = (
     "noise_scale",
     "seed",
@@ -155,7 +160,15 @@ _RESUME_SAC_KEYS = (
     "log_std_min",
     "log_std_max",
     "critic_include_actor_feature",
+    "backup_entropy",
 )
+
+
+def _resume_sac_value(sac: dict, key: str):
+    """Value used by the resume check. Missing ``backup_entropy`` means true."""
+    if key == "backup_entropy":
+        return sac.get(key, True)
+    return sac.get(key)
 
 
 def _same_config_value(left, right) -> bool:
@@ -171,6 +184,7 @@ def assert_resume_config(saved: dict, current: dict) -> None:
 
     ``noise_scale``, the SAC hyperparameters, the network width and depth, and
     the seed ranges must match the checkpoint. ``n_envs`` is not compared.
+    Missing ``sac.backup_entropy`` counts as true.
     """
     mismatches = []
     for key in _RESUME_KEYS:
@@ -179,8 +193,10 @@ def assert_resume_config(saved: dict, current: dict) -> None:
     saved_sac = saved.get("sac") or {}
     current_sac = current.get("sac") or {}
     for key in _RESUME_SAC_KEYS:
-        if not _same_config_value(saved_sac.get(key), current_sac.get(key)):
-            mismatches.append(f"sac.{key}: checkpoint {saved_sac.get(key)!r} current {current_sac.get(key)!r}")
+        saved_value = _resume_sac_value(saved_sac, key)
+        current_value = _resume_sac_value(current_sac, key)
+        if not _same_config_value(saved_value, current_value):
+            mismatches.append(f"sac.{key}: checkpoint {saved_value!r} current {current_value!r}")
     if mismatches:
         raise SystemExit("resume refused, immutable config differs:\n" + "\n".join(mismatches))
 

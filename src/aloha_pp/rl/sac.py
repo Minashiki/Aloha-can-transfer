@@ -3,7 +3,9 @@
 Critic, actor, then temperature, then a Polyak update of both Q networks.
 The backup uses the minimum target Q and stops the bootstrap on terminal
 transitions only. ``target_entropy`` is the value the official can config
-sets (0), not ``-action_dim``.
+sets (0), not ``-action_dim``. ``backup_entropy`` defaults to true and keeps
+that backup. Set it false to drop ``alpha * log pi`` from the critic target
+only. The actor loss and the temperature loss stay.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ class SAC:
         tau: float,
         target_entropy: float,
         init_alpha: float = 1.0,
+        backup_entropy: bool = True,
     ) -> None:
         self.actor = actor
         self.critic = critic
@@ -50,6 +53,7 @@ class SAC:
         self.gamma = float(gamma)
         self.tau = float(tau)
         self.target_entropy = float(target_entropy)
+        self.backup_entropy = bool(backup_entropy)
         # init_alpha 1 keeps the historical zero. log(1) is not used, so the
         # parameter bits stay identical to torch.zeros(()).
         device = next(actor.parameters()).device
@@ -68,14 +72,30 @@ class SAC:
     def alpha(self) -> torch.Tensor:
         return self.log_alpha.exp()
 
+    def _bellman_backup(
+        self,
+        batch: dict[str, torch.Tensor],
+        reward: torch.Tensor,
+        terminated: torch.Tensor,
+    ) -> torch.Tensor:
+        """Critic target. The next action is always sampled.
+
+        ``next_logp`` is subtracted only when ``backup_entropy`` is true, which
+        is the historical line ``next_q - alpha * next_logp``. When the switch
+        is false the log probability is unused and the backup is
+        ``td_target(reward, terminated, gamma, min_q(next))``.
+        """
+        next_action, next_logp = self.actor.sample(batch["next_feat"])
+        next_q = self.target.min_q(batch["next_priv"], batch["next_feat"], next_action)
+        if self.backup_entropy:
+            next_q = next_q - self.alpha.detach() * next_logp
+        return td_target(reward, terminated, self.gamma, next_q)
+
     def update(self, batch: dict[str, torch.Tensor]) -> dict[str, float]:
         reward = batch["reward"]
         terminated = batch["terminated"]
         with torch.no_grad():
-            next_action, next_logp = self.actor.sample(batch["next_feat"])
-            next_q = self.target.min_q(batch["next_priv"], batch["next_feat"], next_action)
-            next_q = next_q - self.alpha.detach() * next_logp
-            backup = td_target(reward, terminated, self.gamma, next_q)
+            backup = self._bellman_backup(batch, reward, terminated)
 
         q1, q2 = self.critic(batch["priv"], batch["feat"], batch["action"])
         critic_loss = torch.nn.functional.mse_loss(q1, backup) + torch.nn.functional.mse_loss(q2, backup)
@@ -122,10 +142,7 @@ class SAC:
         reward = batch["reward"]
         terminated = batch["terminated"]
         with torch.no_grad():
-            next_action, next_logp = self.actor.sample(batch["next_feat"])
-            next_q = self.target.min_q(batch["next_priv"], batch["next_feat"], next_action)
-            next_q = next_q - self.alpha.detach() * next_logp
-            backup = td_target(reward, terminated, self.gamma, next_q)
+            backup = self._bellman_backup(batch, reward, terminated)
 
         q1, q2 = self.critic(batch["priv"], batch["feat"], batch["action"])
         critic_loss = torch.nn.functional.mse_loss(q1, backup) + torch.nn.functional.mse_loss(q2, backup)
