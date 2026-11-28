@@ -103,7 +103,11 @@ def _timed_finalize(buffer, actor, critic, device, **kwargs) -> dict:
 
         return inner
 
-    original = (buffer._augment, buffer._compute_values, buffer._compute_logprobs)
+    # Wrappers close over the bound methods they time. A bound method references
+    # the buffer, so writing it back as an instance attribute would cycle and
+    # keep the images alive until a generational collection. Delete the
+    # overrides instead; attribute lookup then uses the class methods again.
+    names = ("_augment", "_compute_values", "_compute_logprobs")
     buffer._augment = _wrap("augment_s", buffer._augment)
     buffer._compute_values = _wrap("value_s", buffer._compute_values)
     buffer._compute_logprobs = _wrap("logprob_s", buffer._compute_logprobs)
@@ -114,7 +118,9 @@ def _timed_finalize(buffer, actor, critic, device, **kwargs) -> dict:
         sync_device(device)
         times["finalize_s"] = time.perf_counter() - started
     finally:
-        buffer._augment, buffer._compute_values, buffer._compute_logprobs = original
+        for name in names:
+            if name in buffer.__dict__:
+                delattr(buffer, name)
     return times
 
 
