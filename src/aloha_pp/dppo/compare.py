@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+import statistics
 from pathlib import Path
 
 from aloha_pp.rl.compare import (
@@ -106,15 +107,101 @@ def _noise(name: str) -> str:
     return ""
 
 
-def _paired_with(base: str, dppo_names: list[str]) -> list[str]:
-    """bc_seeded only with seeded DPPO, bc_zero only with zero, dsrl_best with every DPPO row."""
+def _paired_with(base: str, dppo_names: list[str], selected: str) -> list[str]:
+    """bc_seeded only with seeded DPPO, bc_zero only with zero, the selected DSRL row with every DPPO row."""
     if base == "bc_seeded":
         return [name for name in dppo_names if name.endswith("_seeded")]
     if base == "bc_zero":
         return [name for name in dppo_names if name.endswith("_zero")]
-    if base == "dsrl_best":
+    if base == selected:
         return list(dppo_names)
     return []
+
+
+def resolve_selected_baseline(baselines: tuple[str, ...] | list[str], selected_baseline: str) -> str:
+    """``dsrl_best`` stays the selected row when it is one of the baselines.
+
+    A caller that passes ``dsrl_v6_selected`` (and not ``dsrl_best``) is the
+    V6 selected row. An explicit ``selected_baseline`` that is in ``baselines``
+    wins.
+    """
+    if selected_baseline in baselines:
+        return selected_baseline
+    for base in baselines:
+        if str(base).endswith("_selected"):
+            return str(base)
+    return selected_baseline
+
+
+def _retarget_summary(summary: dict, episodes: list[dict]) -> dict:
+    """Recompute the success table, IK tick sums, and video seeds for a subset.
+
+    Episode records store ``ik_current_fail_ticks``, ``ik_preview_fail_ticks``,
+    and ``ik_fail_ticks`` (see ``rollout_episode``). The summary stores the
+    sums under the ``*_sum`` names. ``video`` on an episode is the video path
+    or empty; ``video_seeds`` lists seeds whose ``video`` is set.
+    """
+    from aloha_pp.planning.metrics import wilson_interval
+
+    updated = dict(summary)
+    updated["episodes"] = episodes
+    n = len(episodes)
+    n_success = sum(1 for episode in episodes if episode["success"] is True)
+    updated["n"] = n
+    updated["n_success"] = n_success
+    updated["success_rate"] = float(n_success) / float(n)
+    low, high = wilson_interval(n_success, n)
+    updated["wilson_95"] = [low, high]
+    counts: dict[str, int] = {}
+    for episode in episodes:
+        if episode["success"] is True:
+            continue
+        reason = episode.get("failure")
+        if reason:
+            counts[str(reason)] = counts.get(str(reason), 0) + 1
+    updated["failure_counts"] = counts
+    if episodes and "duration_s" in episodes[0]:
+        updated["duration_s_median"] = float(statistics.median(float(episode["duration_s"]) for episode in episodes))
+    if episodes and "place_xy" in episodes[0]:
+        updated["place_xy_median"] = float(statistics.median(float(episode["place_xy"]) for episode in episodes))
+    updated["ik_current_fail_ticks_sum"] = int(
+        sum(int(episode.get("ik_current_fail_ticks", 0)) for episode in episodes)
+    )
+    updated["ik_preview_fail_ticks_sum"] = int(
+        sum(int(episode.get("ik_preview_fail_ticks", 0)) for episode in episodes)
+    )
+    updated["ik_fail_ticks_sum"] = int(sum(int(episode.get("ik_fail_ticks", 0)) for episode in episodes))
+    updated["video_seeds"] = [int(episode["seed"]) for episode in episodes if episode.get("video")]
+    return updated
+
+
+def cover_sections(sections: list[tuple[str, dict, dict[int, bool]]], expected: list[int]):
+    """Keep ``expected`` from each section. Extra seeds are dropped. Missing seeds are an error.
+
+    This is the smoke relaxation. Formal compares use ``exact`` and still
+    require every file to contain only the requested seeds.
+    """
+    required = [int(seed) for seed in expected]
+    if len(required) != len(set(required)):
+        dup = sorted({seed for seed in required if required.count(seed) > 1})
+        raise ValueError(f"seed set contains duplicates: {dup}")
+    target = set(required)
+    narrowed = []
+    for name, summary, success in sections:
+        found = set(_unique_seeds(summary["episodes"], name))
+        missing = sorted(target - found)
+        if missing:
+            raise ValueError(f"{name} seed set differs; missing {missing} extra []")
+        by_seed = {int(episode["seed"]): episode for episode in summary["episodes"] if int(episode["seed"]) in target}
+        ordered = [by_seed[seed] for seed in required]
+        new_success = {}
+        for seed in required:
+            if seed in success:
+                new_success[seed] = bool(success[seed])
+            else:
+                new_success[seed] = ordered[required.index(seed)]["success"] is True
+        narrowed.append((name, _retarget_summary(summary, ordered), new_success))
+    return narrowed
 
 
 def build_dppo_report(
@@ -123,15 +210,25 @@ def build_dppo_report(
     baselines: tuple[str, ...] = ("bc_seeded", "bc_zero", "dsrl_best"),
     primary: str = "dppo_best_seeded",
     expected_seeds: list[int] | None = None,
+    selected_baseline: str = "dsrl_best",
+    seed_match: str = "exact",
 ) -> dict:
     """Rows in ``sections`` order. Pairing follows the noise each method actually uses.
 
     Every section must contain the same seeds, with no duplicates. The default
-    set is 0–49. ``expected_seeds`` replaces that set.
+    set is 0–49. ``expected_seeds`` replaces that set. ``seed_match='cover'``
+    allows a file to hold a superset and compares only ``expected_seeds``.
+    ``selected_baseline`` is the DSRL row paired with every DPPO row. The
+    default remains ``dsrl_best``.
     """
+    if seed_match not in {"exact", "cover"}:
+        raise ValueError(f"seed_match must be exact or cover, got {seed_match!r}")
     if expected_seeds is None:
         expected_seeds = list(range(50))
+    if seed_match == "cover":
+        sections = cover_sections(sections, expected_seeds)
     require_same_seeds(sections, expected_seeds)
+    selected = resolve_selected_baseline(baselines, selected_baseline)
     rows = []
     maps = {}
     for name, summary, success in sections:
@@ -146,7 +243,7 @@ def build_dppo_report(
     for base in baselines:
         if base not in maps:
             continue
-        for name in _paired_with(base, dppo_names):
+        for name in _paired_with(base, dppo_names, selected):
             pair = transitions(maps[base], maps[name])
             improve = len(pair["right_only"])
             regress = len(pair["left_only"])

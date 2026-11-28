@@ -6,6 +6,7 @@ of that file, and refuses config changes that would change the training run.
 
 from __future__ import annotations
 
+import copy
 import os
 from pathlib import Path
 
@@ -13,10 +14,46 @@ import numpy as np
 import torch
 
 from aloha_pp.dppo.collect import make_sampling_generator
+from aloha_pp.policy.checkpoint import git_stamp
 from aloha_pp.rl.checkpoint import sha256_file
 
 
+def safe_git_stamp() -> dict:
+    """``git_stamp()`` once, without letting a missing git stop the caller.
+
+    Success keeps ``git_stamp``'s meaning, including untracked files as dirty.
+    Any failure returns null provenance plus a short ``git_error`` and prints
+    one warning. Training calls this once and reuses the dict.
+    """
+    try:
+        stamp = git_stamp()
+    except Exception as exc:
+        detail = f"{type(exc).__name__}: {exc}"
+        print(f"warning: git stamp unavailable ({detail}); git_commit and git_dirty are null", flush=True)
+        return {"git_commit": None, "git_dirty": None, "git_error": detail}
+    return {"git_commit": stamp["git_commit"], "git_dirty": stamp["git_dirty"]}
+
+
+def provenance_fields(stamp: dict | None = None) -> dict:
+    """Copy a stamp onto a checkpoint. ``git_error`` is present only after a failure."""
+    record = safe_git_stamp() if stamp is None else stamp
+    fields = {"git_commit": record["git_commit"], "git_dirty": record["git_dirty"]}
+    if record.get("git_error"):
+        fields["git_error"] = record["git_error"]
+    return fields
+
+
 FORMAT = "aloha_pp.dppo.train.v1"
+SNAPSHOT_FORMAT = "aloha_pp.dppo.snapshot.v1"
+
+# Keys ``DPPOActor`` needs. A snapshot stores these and not the optimizers.
+ACTOR_CFG_KEYS = (
+    "ft_denoising_steps",
+    "eta",
+    "min_sampling_denoising_std",
+    "min_logprob_denoising_std",
+    "randn_clip_value",
+)
 
 # Fields whose change would make a resumed run a different experiment.
 # ``n_envs`` is included because the reward scaler keeps one return per env.
@@ -85,6 +122,10 @@ RESUME_KEYS = (
     "lr_warmup_steps",
     "checkpoint_select",
 )
+# ``snapshot_min_val_success`` is not compared. Missing means snapshots stay
+# off, so an older ``ckpt_last`` whose cfg has no such key still resumes.
+# ``git_commit`` / ``git_dirty`` / ``git_error`` live on the payload, not in
+# ``cfg``, and are not compared on resume.
 
 
 def _temporary(path: Path) -> Path:
@@ -155,6 +196,57 @@ def assert_eval_source(payload: dict, bc_sha256: str) -> None:
             "eval refused, M6 checkpoint sha256 differs: "
             f"checkpoint {saved} file {bc_sha256}"
         )
+
+
+def is_snapshot_payload(payload: dict) -> bool:
+    return payload.get("format") == SNAPSHOT_FORMAT or payload.get("purpose") == "snapshot"
+
+
+def snapshot_filename(completed: int) -> str:
+    """``ckpt_val_itr`` plus the completed-iteration count, four digits minimum.
+
+    The count is the iteration number after that iteration finishes (1 for the
+    first iteration). The name does not include the transition count.
+    """
+    return f"ckpt_val_itr{int(completed):04d}.pt"
+
+
+def actor_cfg_from_mapping(cfg: dict) -> dict:
+    missing = [key for key in ACTOR_CFG_KEYS if key not in cfg]
+    if missing:
+        raise KeyError(f"actor config is missing {missing}")
+    return {
+        "ft_denoising_steps": int(cfg["ft_denoising_steps"]),
+        "eta": float(cfg["eta"]),
+        "min_sampling_denoising_std": float(cfg["min_sampling_denoising_std"]),
+        "min_logprob_denoising_std": float(cfg["min_logprob_denoising_std"]),
+        "randn_clip_value": float(cfg["randn_clip_value"]),
+    }
+
+
+def actor_cfg_from_payload(payload: dict) -> dict:
+    """Actor hyperparameters from a snapshot's ``actor_cfg``, or from ``cfg``."""
+    if is_snapshot_payload(payload) and isinstance(payload.get("actor_cfg"), dict):
+        return actor_cfg_from_mapping(payload["actor_cfg"])
+    return actor_cfg_from_mapping(payload["cfg"])
+
+
+def assert_eval_payload(payload: dict, bc_sha256: str) -> None:
+    """Accept a training checkpoint or an actor snapshot of this M6 file.
+
+    A training checkpoint still goes through ``assert_eval_source``.
+    """
+    if is_snapshot_payload(payload):
+        saved = payload.get("bc_sha256")
+        if str(saved) != str(bc_sha256):
+            raise RuntimeError(
+                "eval refused, M6 checkpoint sha256 differs: "
+                f"checkpoint {saved} file {bc_sha256}"
+            )
+        if "actor_ft" not in payload:
+            raise RuntimeError("eval refused, snapshot is missing actor_ft")
+        return
+    assert_eval_source(payload, bc_sha256)
 
 
 def load_training(path: Path, device: torch.device | str) -> dict:
@@ -240,8 +332,9 @@ def build_payload(
     transitions: int,
     best_val: int,
     purpose: str = "train",
+    provenance: dict | None = None,
 ) -> dict:
-    return {
+    payload = {
         "format": FORMAT,
         "purpose": str(purpose),
         "actor_ft": actor.actor_ft.state_dict(),
@@ -263,6 +356,47 @@ def build_payload(
         "bc_sha256": str(bc_sha256),
         "cfg": cfg,
     }
+    payload.update(provenance_fields(provenance))
+    return payload
+
+
+def build_snapshot_payload(
+    *,
+    actor,
+    cfg: dict,
+    bc_path: Path,
+    bc_sha256: str,
+    completed_iterations: int,
+    transitions: int,
+    val_success: int,
+    seed_stream_next: int,
+    snapshot_min_val_success: int,
+    snapshot_min_val_success_source: str,
+    provenance: dict | None = None,
+) -> dict:
+    """Actor weights and the fields an eval needs. No optimizer, critic, or RNG.
+
+    ``provenance`` is the stamp taken at training start. Omitting it takes a
+    new one, still through ``safe_git_stamp``.
+    """
+    stored_cfg = copy.deepcopy(cfg)
+    payload = {
+        "format": SNAPSHOT_FORMAT,
+        "purpose": "snapshot",
+        "actor_ft": actor.actor_ft.state_dict(),
+        "actor_cfg": actor_cfg_from_mapping(stored_cfg),
+        "cfg": stored_cfg,
+        "bc_checkpoint": str(bc_path),
+        "bc_sha256": str(bc_sha256),
+        "completed_iterations": int(completed_iterations),
+        "transitions": int(transitions),
+        "val_success": int(val_success),
+        "seed_stream_next": int(seed_stream_next),
+        "snapshot_min_val_success": int(snapshot_min_val_success),
+        "snapshot_min_val_success_source": str(snapshot_min_val_success_source),
+    }
+    payload.update(provenance_fields(provenance))
+    return payload
 
 
 def restore_training(

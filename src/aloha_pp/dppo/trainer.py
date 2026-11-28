@@ -10,12 +10,23 @@ success count.
 The actor scheduler steps only after critic warmup. That step lives in
 ``ppo_update``, which runs before validation. ``ckpt_best`` is replaced
 only when the counted validation successes are strictly greater.
-``ckpt_last`` is written every iteration.
+``ckpt_last`` is written every iteration, after the snapshot, so a failed
+snapshot does not advance the resume anchor.
+
+``snapshot_min_val_success`` is off when the key is missing or null.
+``M9_SNAPSHOT_MIN_VAL_SUCCESS``, when non-empty, overrides the key. While
+the switch is off, the checkpoint file names and ``train_log.jsonl``
+records stay as they are (checkpoints gain only the git provenance
+fields). While it is on, an iteration whose actor actually updated and
+whose validation successes meet the threshold writes
+``snapshots/ckpt_val_itrXXXX.pt``. Critic-warmup iterations do not.
+Git provenance is read once at startup, whether or not the switch is on.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -23,7 +34,14 @@ import numpy as np
 import torch
 
 from aloha_pp.dppo.buffer import RolloutBuffer
-from aloha_pp.dppo.checkpoint import atomic_write_text, build_payload, save_training
+from aloha_pp.dppo.checkpoint import (
+    atomic_write_text,
+    build_payload,
+    build_snapshot_payload,
+    safe_git_stamp,
+    save_training,
+    snapshot_filename,
+)
 from aloha_pp.dppo.collect import collect_iteration, env_setup, sync_device
 from aloha_pp.dppo.update import loss_kwargs_from_config, ppo_update
 from aloha_pp.dppo.validate import run_validation
@@ -100,6 +118,77 @@ def _timed_finalize(buffer, actor, critic, device, **kwargs) -> dict:
     return times
 
 
+def snapshot_settings(cfg: dict) -> tuple[int | None, str | None]:
+    """Return ``(threshold, source)``. Source is ``config`` or ``env``.
+
+    A missing key or null stays off. A non-empty ``M9_SNAPSHOT_MIN_VAL_SUCCESS``
+    replaces the configured value and marks the source ``env``. An empty
+    environment variable does not.
+    """
+    raw = cfg.get("snapshot_min_val_success", None)
+    source = "config" if raw is not None else None
+    env = os.environ.get("M9_SNAPSHOT_MIN_VAL_SUCCESS")
+    if env is not None and env.strip() != "":
+        raw = env.strip()
+        source = "env"
+    if raw is None:
+        return None, None
+    return int(raw), source
+
+
+def snapshot_min_success(cfg: dict) -> int | None:
+    """Return the snapshot threshold, or None when snapshots are off."""
+    value, _source = snapshot_settings(cfg)
+    return value
+
+
+def _write_snapshot(
+    out_dir: Path,
+    *,
+    actor,
+    cfg: dict,
+    bc_path: Path,
+    bc_sha256: str,
+    completed: int,
+    transitions: int,
+    val_success: int,
+    actor_updated: bool,
+    snap_min: int,
+    snap_source: str,
+    seed_stream_next: int,
+    provenance: dict,
+) -> str | None:
+    """Write one actor snapshot. Return its file name, or None when nothing was written.
+
+    An existing file is left in place so a resume does not replace it.
+    """
+    if not actor_updated or int(val_success) < int(snap_min):
+        return None
+    name = snapshot_filename(completed)
+    path = out_dir / "snapshots" / name
+    if path.is_file():
+        print(f"snapshot exists, left unchanged {path.name}", flush=True)
+        return None
+    save_training(
+        path,
+        build_snapshot_payload(
+            actor=actor,
+            cfg=cfg,
+            bc_path=bc_path,
+            bc_sha256=bc_sha256,
+            completed_iterations=completed,
+            transitions=transitions,
+            val_success=val_success,
+            seed_stream_next=seed_stream_next,
+            snapshot_min_val_success=snap_min,
+            snapshot_min_val_success_source=snap_source,
+            provenance=provenance,
+        ),
+    )
+    print(f"snapshot {path.name} val success {int(val_success)}", flush=True)
+    return name
+
+
 def _write_selected(path: Path, *, best_val: int, completed: int) -> None:
     payload = {
         "primary": "ckpt_best.pt",
@@ -152,6 +241,13 @@ def train(
     """Run ``run_iterations`` more iterations, starting at ``completed``."""
     out_dir = Path(out_dir)
     assert_m9_output(out_dir)
+    provenance = safe_git_stamp()
+    snap_min, snap_source = snapshot_settings(cfg)
+    if snap_min is not None:
+        print(
+            f"snapshots on: snapshot_min_val_success={int(snap_min)} source={snap_source}",
+            flush=True,
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = out_dir / "train_log.jsonl"
     device = torch.device(actor.device)
@@ -238,13 +334,33 @@ def train(
                 transitions=transitions,
                 best_val=best_val,
                 purpose="train",
+                provenance=provenance,
             )
             sync_device(device)
             io_started = time.perf_counter()
-            save_training(out_dir / "ckpt_last.pt", payload)
+            # Snapshot first, then ckpt_best, then ckpt_last. A failed snapshot
+            # leaves the resume anchor on the previous iteration.
+            written_snapshot = None
+            if snap_min is not None:
+                written_snapshot = _write_snapshot(
+                    out_dir,
+                    actor=actor,
+                    cfg=cfg,
+                    bc_path=bc_path,
+                    bc_sha256=bc_sha256,
+                    completed=completed,
+                    transitions=transitions,
+                    val_success=int(validated["n_success"]),
+                    actor_updated=bool(updated["actor_updated"]),
+                    snap_min=snap_min,
+                    snap_source=str(snap_source),
+                    seed_stream_next=int(stream.next),
+                    provenance=provenance,
+                )
             if improved:
                 save_training(out_dir / "ckpt_best.pt", payload)
             _write_selected(out_dir / "selected.json", best_val=best_val, completed=completed)
+            save_training(out_dir / "ckpt_last.pt", payload)
             sync_device(device)
             io_s = time.perf_counter() - io_started
             record = {
@@ -287,6 +403,9 @@ def train(
                 "actor_lr": float(actor_opt.param_groups[0]["lr"]),
                 "critic_lr": float(critic_opt.param_groups[0]["lr"]),
             }
+            # Only a turned-on switch adds this key. Off keeps the old record.
+            if snap_min is not None:
+                record["snapshot"] = written_snapshot
             # Append, then store the clock through that write. The replacement is atomic.
             record["iter_wall_s"] = time.perf_counter() - iter_started
             _log(log_path, record)

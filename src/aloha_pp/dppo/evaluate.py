@@ -12,7 +12,17 @@ from pathlib import Path
 
 import torch
 
-from aloha_pp.dppo.actor import Eta0Policy
+from aloha_pp.dppo.actor import DPPOActor, Eta0Policy
+from aloha_pp.dppo.checkpoint import (
+    actor_cfg_from_mapping,
+    actor_cfg_from_payload,
+    assert_eval_payload,
+    assert_eval_source,
+    bc_digest,
+    is_snapshot_payload,
+    load_training,
+)
+from aloha_pp.policy.checkpoint import load_checkpoint
 from aloha_pp.policy.rollout import (
     render_environment,
     rollout_episode,
@@ -21,7 +31,76 @@ from aloha_pp.policy.rollout import (
     write_eval_log,
 )
 from aloha_pp.rl.evaluate import chunk_noise_fn, record_episode
+from aloha_pp.robot import repo_root
 from aloha_pp.sim.c3 import make_c3_env
+
+
+def resolve_bc_checkpoint(bc_checkpoint: Path | str, root: Path) -> Path:
+    path = Path(bc_checkpoint)
+    if not path.is_absolute():
+        path = Path(root) / path
+    return path
+
+
+def load_shared_bc(bc_checkpoint: Path, device) -> tuple:
+    """Load M6 once and hash it once.
+
+    ``DPPOActor`` deep-copies ``bc.ema`` into ``actor_ft``
+    (``src/aloha_pp/dppo/actor.py``). Several actors can share this policy:
+    loading a snapshot's ``actor_ft`` does not write back into the BC weights.
+    """
+    path = Path(bc_checkpoint)
+    if not path.is_file():
+        raise SystemExit(f"M6 checkpoint not found: {path}")
+    digest = bc_digest(path)
+    policy, _blob = load_checkpoint(path, device)
+    policy.eval()
+    policy.requires_grad_(False)
+    return policy, digest
+
+
+def load_eval_actor(
+    checkpoint: Path,
+    device,
+    root: Path | None = None,
+    bc_checkpoint: Path | str | None = None,
+    policy=None,
+    bc_sha256: str | None = None,
+):
+    """Build an eta-0 actor from a training checkpoint or an actor snapshot.
+
+    A training checkpoint still checks ``purpose == 'train'`` through
+    ``assert_eval_source``. A snapshot uses ``actor_cfg`` and the same
+    M6 sha256 check. ``bc_checkpoint`` is the M6 file to load. There is no
+    fallback when that path is missing. The payload ``bc_sha256`` is always
+    compared with the file that was actually opened. Pass ``policy`` and
+    ``bc_sha256`` from ``load_shared_bc`` to reuse one M6 load.
+    """
+    root = repo_root() if root is None else Path(root)
+    payload = load_training(checkpoint, device)
+    if policy is None:
+        if bc_checkpoint is None:
+            bc = Path(payload["bc_checkpoint"])
+            if not bc.is_absolute():
+                bc = root / bc
+        else:
+            bc = resolve_bc_checkpoint(bc_checkpoint, root)
+        policy, bc_sha256 = load_shared_bc(bc, device)
+    elif bc_sha256 is None:
+        raise ValueError("bc_sha256 is required when policy is already loaded")
+    try:
+        if is_snapshot_payload(payload):
+            assert_eval_payload(payload, bc_sha256)
+            cfg = actor_cfg_from_payload(payload)
+        else:
+            assert_eval_source(payload, bc_sha256)
+            cfg = actor_cfg_from_mapping(payload["cfg"])
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    actor = DPPOActor(policy, cfg)
+    actor.actor_ft.load_state_dict(payload["actor_ft"])
+    actor.actor_ft.eval()
+    return actor, policy
 
 
 def evaluate_dppo(
