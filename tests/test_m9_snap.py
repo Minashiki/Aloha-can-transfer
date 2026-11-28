@@ -1403,3 +1403,172 @@ def test_snapshot_eval_without_method_exits(tmp_path, monkeypatch) -> None:
     )
     with pytest.raises(SystemExit, match="--method"):
         module.main()
+
+
+def _selection_train(tmp_path: Path, rows: list[tuple[int, int, int]]) -> Path:
+    """``rows`` are ``(completed_iterations, val_success, seed_stream_next)``."""
+    train_dir = tmp_path / "train"
+    snap_dir = train_dir / "snapshots"
+    snap_dir.mkdir(parents=True)
+    cfg = _cfg()
+    cfg["n_val_episodes"] = 2
+    newest = 0
+    for completed, val_success, stream_next in rows:
+        newest = max(newest, int(completed))
+        torch.save(
+            {
+                "format": SNAPSHOT_FORMAT,
+                "purpose": "snapshot",
+                "completed_iterations": int(completed),
+                "transitions": int(completed) * 4,
+                "val_success": int(val_success),
+                "cfg": cfg,
+                "actor_ft": {"resident": int(completed)},
+                "bc_sha256": "abc",
+                "seed_stream_next": int(stream_next),
+            },
+            snap_dir / snapshot_filename(completed),
+        )
+    torch.save(
+        {"seed_stream_next": 10002, "cfg": cfg, "completed_iterations": newest, "bc_sha256": "abc"},
+        train_dir / "ckpt_last.pt",
+    )
+    (train_dir / "train_log.jsonl").write_text("", encoding="utf-8")
+    return train_dir
+
+
+def _install_select_fakes(select, monkeypatch, calls: dict) -> None:
+    monkeypatch.setattr(select, "assert_m9_output", lambda *args, **kwargs: None)
+
+    def fake_bc(path, device):
+        del path, device
+        calls["bc"] = calls.get("bc", 0) + 1
+        return _FakePolicy(), "digest-1"
+
+    def fake_load(checkpoint, device, root, bc_checkpoint=None, policy=None, bc_sha256=None):
+        del device, root, bc_checkpoint, bc_sha256
+        return _FakeActor(policy, {"ft_denoising_steps": 8}), policy
+
+    def fake_eval(actor_obj, seeds, **kwargs):
+        del actor_obj
+        name = Path(kwargs["checkpoint"]).name
+        calls["names"].append(name)
+        out_dir = Path(kwargs["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        successes = {int(seeds[0])} if "0003" in name else set()
+        summary = _summary(list(seeds), successes)
+        summary["format"] = "aloha_pp.eval.v1"
+        summary["method"] = kwargs["label"]
+        summary["noise"] = kwargs["noise"]
+        summary["episode_timeout_s"] = kwargs["timeout_s"]
+        (out_dir / "eval.json").write_text(json.dumps(summary), encoding="utf-8")
+        lines = ["seed,success"]
+        for episode in summary["episodes"]:
+            lines.append(f"{episode['seed']},{str(episode['success']).lower()}")
+        (out_dir / "episodes.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(select, "load_shared_bc", fake_bc)
+    monkeypatch.setattr(select, "load_eval_actor", fake_load)
+    monkeypatch.setattr(select, "evaluate_dppo", fake_eval)
+
+
+def _run_select(select, monkeypatch, train_dir: Path, out: Path, *extra: str) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "m9_select.py",
+            "--train-dir",
+            str(train_dir),
+            "--seeds",
+            "900000-900001",
+            "--out",
+            str(out),
+            "--bc-checkpoint",
+            str(out.parent / "m6.pt"),
+            *extra,
+        ],
+    )
+    select.main()
+
+
+def test_min_train_val_defaults_to_every_snapshot(tmp_path, monkeypatch) -> None:
+    select = _load_script("m9_select.py", "m9_select_filter_default")
+    calls = {"names": []}
+    _install_select_fakes(select, monkeypatch, calls)
+    train_dir = _selection_train(tmp_path, [(3, 0, 10004), (4, 2, 10008)])
+    out = tmp_path / "select"
+    _run_select(select, monkeypatch, train_dir, out)
+    assert calls["names"] == ["ckpt_val_itr0003.pt", "ckpt_val_itr0004.pt"]
+    payload = json.loads((out / "select.json").read_text(encoding="utf-8"))
+    assert payload["min_train_val"] is None
+    assert payload["n_candidates"] == 2
+    assert payload["n_filtered"] == 0
+    assert payload["filtered"] == []
+    assert [row["completed_iterations"] for row in payload["ranking"]] == [3, 4]
+    assert "min_train_val `none`" in (out / "select.md").read_text(encoding="utf-8")
+
+
+def test_min_train_val_keeps_candidates_and_a_lower_rerun_adds_only_new_ones(tmp_path, monkeypatch) -> None:
+    select = _load_script("m9_select.py", "m9_select_filter_rerun")
+    calls = {"names": []}
+    _install_select_fakes(select, monkeypatch, calls)
+    train_dir = _selection_train(tmp_path, [(3, 0, 10004), (4, 2, 10008)])
+    out = tmp_path / "select"
+    _run_select(select, monkeypatch, train_dir, out, "--min-train-val", "2")
+    assert calls["names"] == ["ckpt_val_itr0004.pt"]
+    payload = json.loads((out / "select.json").read_text(encoding="utf-8"))
+    assert payload["min_train_val"] == 2
+    assert payload["n_candidates"] == 1
+    assert payload["n_filtered"] == 1
+    assert payload["filtered"] == [
+        {
+            "snapshot": "snapshots/ckpt_val_itr0003.pt",
+            "completed_iterations": 3,
+            "val_success": 0,
+        }
+    ]
+    assert payload["selected"] == "ckpt_val_itr0004.pt"
+    text = (out / "select.md").read_text(encoding="utf-8")
+    assert "Filtered out 1." in text
+    assert "ckpt_val_itr0003.pt" in text
+    assert "val_success 0" in text
+    calls["names"].clear()
+    _run_select(select, monkeypatch, train_dir, out, "--min-train-val", "0")
+    assert calls["names"] == ["ckpt_val_itr0003.pt"]
+    widened = json.loads((out / "select.json").read_text(encoding="utf-8"))
+    assert widened["n_candidates"] == 2
+    assert widened["n_filtered"] == 0
+    assert widened["selected"] == "ckpt_val_itr0003.pt"
+    calls["names"].clear()
+    _run_select(select, monkeypatch, train_dir, out, "--min-train-val", "2")
+    assert calls["names"] == []
+    narrowed = json.loads((out / "select.json").read_text(encoding="utf-8"))
+    assert [row["completed_iterations"] for row in narrowed["ranking"]] == [4]
+    assert narrowed["selected"] == "ckpt_val_itr0004.pt"
+
+
+def test_min_train_val_errors_when_nothing_qualifies(tmp_path, monkeypatch) -> None:
+    select = _load_script("m9_select.py", "m9_select_filter_empty")
+    calls = {"names": []}
+    _install_select_fakes(select, monkeypatch, calls)
+    train_dir = _selection_train(tmp_path, [(3, 0, 10004), (4, 1, 10008)])
+    out = tmp_path / "select"
+    with pytest.raises(SystemExit, match=r">= 5") as caught:
+        _run_select(select, monkeypatch, train_dir, out, "--min-train-val", "5")
+    message = str(caught.value)
+    assert "val_success 0/2" in message
+    assert "val_success 1/2" in message
+    assert "distribution: 0 x1, 1 x1" in message
+    assert calls["names"] == []
+    assert not (out / "select.json").exists()
+
+
+def test_train_val_filter_still_checks_every_snapshot(tmp_path, monkeypatch) -> None:
+    select = _load_script("m9_select.py", "m9_select_filter_seeds")
+    calls = {"names": []}
+    _install_select_fakes(select, monkeypatch, calls)
+    train_dir = _selection_train(tmp_path, [(4, 8, 10010), (8, 0, 900003)])
+    with pytest.raises(SystemExit, match="training episode"):
+        _run_select(select, monkeypatch, train_dir, tmp_path / "select", "--min-train-val", "5")
+    assert calls["names"] == []

@@ -11,6 +11,12 @@ Snapshot files are ``snapshots/ckpt_val_itrXXXX.pt``. ``XXXX`` is the
 completed-iteration count after that iteration (four digits minimum) and does
 not include the transition count.
 
+``--min-train-val N`` evaluates only snapshots whose training ``val_success``
+is at least ``N``. Omitting it evaluates every snapshot. Seed checks and the
+snapshot-agreement checks still see every snapshot. A later run with a lower
+threshold evaluates only the snapshots that newly qualify; ranking uses the
+current candidates.
+
 Run:
   conda run -n AIControl --no-capture-output python -u scripts/m9_select.py \
     --train-dir outputs/m9/train --out outputs/m9/select
@@ -261,6 +267,53 @@ def result_is_complete(directory: Path, seeds: list[int], noise: str, timeout_s:
     return True
 
 
+def candidates_by_train_val(
+    loaded: list[tuple[dict, Path]],
+    min_train_val: int | None,
+) -> tuple[list[tuple[dict, Path]], list[dict]]:
+    """Split snapshots into those to rank and those left out.
+
+    ``None`` keeps every snapshot. A snapshot is left out when its training
+    ``val_success`` is below ``min_train_val``.
+    """
+    if min_train_val is None:
+        return list(loaded), []
+    kept: list[tuple[dict, Path]] = []
+    dropped: list[dict] = []
+    floor = int(min_train_val)
+    for blob, path in loaded:
+        if "val_success" not in blob:
+            raise SystemExit(f"snapshot is missing val_success: {path.name}")
+        success = int(blob["val_success"])
+        record = {
+            "snapshot": f"snapshots/{path.name}",
+            "completed_iterations": int(blob["completed_iterations"]),
+            "val_success": success,
+        }
+        if success >= floor:
+            kept.append((blob, path))
+        else:
+            dropped.append(record)
+    return kept, dropped
+
+
+def raise_if_no_train_val_candidate(min_train_val: int, loaded: list[tuple[dict, Path]]) -> None:
+    """Exit when the training-validation bar removes every snapshot."""
+    counts: Counter = Counter()
+    lines = [
+        f"no snapshots with train validation successes >= {int(min_train_val)}",
+        "train validation success counts:",
+    ]
+    for blob, path in loaded:
+        success = int(blob["val_success"])
+        n_val = int(blob["cfg"]["n_val_episodes"])
+        counts[success] += 1
+        lines.append(f"  {path.name}: val_success {success}/{n_val}")
+    summary = ", ".join(f"{value} x{counts[value]}" for value in sorted(counts))
+    lines.append(f"distribution: {summary}")
+    raise SystemExit("\n".join(lines))
+
+
 def rank_candidates(rows: list[dict]) -> list[dict]:
     """More successes, then shorter successful episodes, then earlier iterations."""
 
@@ -312,11 +365,14 @@ def build_select_payload(
     seeds: list[int],
     val_seeds: set[int],
     noise: str,
+    min_train_val: int | None = None,
+    filtered: list[dict] | None = None,
 ) -> dict:
     if not ranked:
         raise SystemExit("no snapshot results to rank")
     winner = ranked[0]
     name = Path(winner["snapshot"]).name
+    dropped = [] if filtered is None else list(filtered)
     return {
         "checkpoint_select": "m9_selection_seeds",
         "selected": name,
@@ -327,6 +383,10 @@ def build_select_payload(
         "selection_seeds": [int(seed) for seed in seeds],
         "eval_seeds_used_for_selection": False,
         "val_seeds": sorted(int(seed) for seed in val_seeds),
+        "min_train_val": None if min_train_val is None else int(min_train_val),
+        "n_candidates": len(ranked),
+        "n_filtered": len(dropped),
+        "filtered": dropped,
         "ranking": ranked,
     }
 
@@ -343,6 +403,8 @@ def render_select_md(payload: dict) -> str:
         "",
         f"Noise `{payload['noise']}`. Eval seeds 0-49 were not used.",
         "",
+        _filter_note(payload),
+        "",
         "| rank | completed_iterations | transitions | n_success | n | mean_success_duration_s | train_val_success | train_val_n | snapshot |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
@@ -355,6 +417,18 @@ def render_select_md(payload: dict) -> str:
             f"{row['train_val_n']} | {row['snapshot']} |"
         )
     lines.append("")
+    return "\n".join(lines)
+
+
+def _filter_note(payload: dict) -> str:
+    minimum = payload.get("min_train_val")
+    shown = "none" if minimum is None else str(int(minimum))
+    lines = [
+        f"min_train_val `{shown}`. Candidates {int(payload.get('n_candidates', len(payload['ranking'])))}. "
+        f"Filtered out {int(payload.get('n_filtered', 0))}."
+    ]
+    for row in payload.get("filtered") or []:
+        lines.append(f"- `{row['snapshot']}` val_success {int(row['val_success'])}")
     return "\n".join(lines)
 
 
@@ -395,6 +469,12 @@ def main() -> None:
         default="outputs/m6/train/ckpt_last.pt",
         help="M6 checkpoint used to build each actor. sha256 must match the snapshots.",
     )
+    parser.add_argument(
+        "--min-train-val",
+        type=int,
+        default=None,
+        help="Evaluate only snapshots whose training val_success is at least this. Default: no filter.",
+    )
     args = parser.parse_args()
     root = repo_root()
     train_dir = _resolve(root, args.train_dir)
@@ -411,8 +491,16 @@ def main() -> None:
     val_seeds = val_seeds_from_config(cfg)
     episode_seeds = episode_seeds_for_run(train_dir, cfg, stream_next)
     assert_selection_seeds(seeds, val_seeds=val_seeds, episode_seeds=episode_seeds)
+    candidates, filtered = candidates_by_train_val(loaded, args.min_train_val)
+    if not candidates:
+        raise_if_no_train_val_candidate(int(args.min_train_val), loaded)
+    if args.min_train_val is not None:
+        print(
+            f"min_train_val {int(args.min_train_val)}: {len(candidates)} candidates, {len(filtered)} filtered",
+            flush=True,
+        )
     pending = []
-    for blob, path in loaded:
+    for blob, path in candidates:
         step_dir = out / path.stem
         if result_is_complete(step_dir, seeds, noise, float(args.timeout_s)):
             print(f"skip {path.name}: {step_dir} already has {len(seeds)} episodes", flush=True)
@@ -458,10 +546,12 @@ def main() -> None:
                 flush=True,
             )
     payload = build_select_payload(
-        rank_candidates(_rows_from_disk(loaded, out)),
+        rank_candidates(_rows_from_disk(candidates, out)),
         seeds=seeds,
         val_seeds=val_seeds,
         noise=noise,
+        min_train_val=args.min_train_val,
+        filtered=filtered,
     )
     write_selection(out, payload)
     print(f"selected {payload['selected']}: {payload['reason']}", flush=True)
