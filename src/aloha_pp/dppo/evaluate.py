@@ -103,6 +103,43 @@ def load_eval_actor(
     return actor, policy
 
 
+class _GLCurrentEnv:
+    """Make MuJoCo's EGL context current before ``reset`` and ``step``.
+
+    Eta-0 sampling runs a CUDA network in this same process. After that
+    work, a camera image can come back a pixel or two off while the arm
+    pose is unchanged, and the episode then diverges. Putting the context
+    back and finishing GL before the environment call removes that
+    duration flip. A long failed episode can still change a few pixels
+    from one process to the next.
+    """
+
+    def __init__(self, env) -> None:
+        self._env = env
+
+    def __getattr__(self, name):
+        return getattr(self._env, name)
+
+    def reset(self, *args, **kwargs):
+        self._restore()
+        return self._env.reset(*args, **kwargs)
+
+    def step(self, *args, **kwargs):
+        self._restore()
+        return self._env.step(*args, **kwargs)
+
+    def _restore(self) -> None:
+        # CUDA work from sample_eta0 has to finish before EGL touches the same GPU.
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        env = self._env
+        renderer = env._get_renderer(int(env.image_height), int(env.image_width))
+        renderer._gl_context.make_current()
+        from OpenGL import GL
+
+        GL.glFinish()
+
+
 def evaluate_dppo(
     agent,
     seeds: list[int],
@@ -129,6 +166,7 @@ def evaluate_dppo(
     m1, m3, m4, m5 = task_configs()
     env = make_c3_env(m1, m3, m4)
     hardware = render_environment(env)
+    env = _GLCurrentEnv(env)
     episodes = []
     have_success = False
     have_failure = False
