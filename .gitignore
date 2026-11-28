@@ -55,6 +55,7 @@ env/
 *.swp
 .DS_Store
 Thumbs.db
+MUJOCO_LOG.TXT
 
 # ---- 临时文件 ----
 /tmp/
