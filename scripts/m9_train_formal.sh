@@ -6,14 +6,22 @@
 #   tmux new -d -s m9formal 'bash scripts/m9_train_formal.sh'
 #
 # 环境变量：
-#   OUT        训练目录，必须在 outputs/m9/ 下（默认 outputs/m9/train_formal）
+#   OUT        训练目录，必须在 outputs/m9/ 下。
+#              不设 SEED 时默认 outputs/m9/train_formal；设了 SEED=N 且没给 OUT 时
+#              默认 outputs/m9/train_formal_sN。调用者给了 OUT 则用调用者的。
 #   CONFIG     配置（默认 configs/m9_dppo_formal.yaml）
 #   CONDA_ENV  conda 环境名（默认 AIControl）
 #   STOP_AFTER 传给 --stop-after，供服务器自检（可选）
 #   SMOKE      为 1 时加 --smoke，输出改到 outputs/m9/smoke_server，不使用 OUT
+#   SEED       非负整数。不设则不传 --seed（配置里的种子，服务器上种子 0 的续训靠这个）。
+#              设了则传 --seed N。非法值直接退出。
 #
+# 另一个种子：
+#   tmux new -d -s m9s3 'SEED=3 bash scripts/m9_train_formal.sh'
 # 冒烟：
 #   tmux new -d -s m9smoke 'SMOKE=1 bash scripts/m9_train_formal.sh'
+# 冒烟某个种子：
+#   tmux new -d -s m9smoke3 'SEED=3 SMOKE=1 bash scripts/m9_train_formal.sh'
 # 服务器自检（正式超参，只跑若干次迭代）：
 #   tmux new -d -s m9check 'STOP_AFTER=2 bash scripts/m9_train_formal.sh'
 
@@ -22,11 +30,27 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 
-OUT="${OUT:-outputs/m9/train_formal}"
 CONFIG="${CONFIG:-configs/m9_dppo_formal.yaml}"
 CONDA_ENV="${CONDA_ENV:-AIControl}"
 SMOKE="${SMOKE:-0}"
 
+# Unset keeps the config seed and the original default directory.
+# A set value must be a non-negative integer, including 0, which is not the same as unset.
+if [ -n "${SEED+x}" ]; then
+  if ! [[ "$SEED" =~ ^[0-9]+$ ]]; then
+    echo "error: SEED must be a non-negative integer, got: ${SEED}" >&2
+    exit 1
+  fi
+  SEED=$((10#$SEED))
+fi
+
+if [ -z "${OUT:-}" ]; then
+  if [ -n "${SEED+x}" ]; then
+    OUT="outputs/m9/train_formal_s${SEED}"
+  else
+    OUT="outputs/m9/train_formal"
+  fi
+fi
 if [ "$SMOKE" = "1" ]; then
   OUT="outputs/m9/smoke_server"
 fi
@@ -64,6 +88,11 @@ set +e
   echo "CONFIG $CONFIG"
   echo "CONDA_ENV $CONDA_ENV"
   echo "SMOKE $SMOKE"
+  if [ -n "${SEED+x}" ]; then
+    echo "SEED $SEED"
+  else
+    echo "SEED unset"
+  fi
   echo "MUJOCO_GL $MUJOCO_GL"
 
   conda run -n "$CONDA_ENV" --no-capture-output python -c '
@@ -135,6 +164,9 @@ print(f"M6 checkpoint {bc}")
     --config "$CONFIG"
     --out "$OUT"
   )
+  if [ -n "${SEED+x}" ]; then
+    cmd+=(--seed "$SEED")
+  fi
   if [ -f "$OUT/ckpt_last.pt" ]; then
     cmd+=(--resume "$OUT/ckpt_last.pt")
     echo "resume $OUT/ckpt_last.pt"

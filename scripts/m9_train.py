@@ -59,6 +59,9 @@ def _apply(cfg: dict, args: argparse.Namespace) -> dict:
         cfg["n_envs"] = int(args.n_envs)
     if args.bc_checkpoint is not None:
         cfg["bc_checkpoint"] = args.bc_checkpoint
+    # None keeps the yaml seed. Episode seeds still start at train_seed_start.
+    if getattr(args, "seed", None) is not None:
+        cfg["seed"] = int(args.seed)
     return cfg
 
 
@@ -114,6 +117,12 @@ def main() -> None:
     parser.add_argument("--bc-checkpoint", default=None)
     parser.add_argument("--resume", default=None)
     parser.add_argument("--n-envs", type=int, default=None)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Override cfg seed. Omit to keep the config value. Episode seeds stay on train_seed_start.",
+    )
     parser.add_argument("--device", default=None)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument(
@@ -156,6 +165,7 @@ def main() -> None:
         bc = root / bc
     cfg["bc_checkpoint"] = str(bc)
     digest = bc_digest(bc)
+    print(f"seed {int(cfg['seed'])}", flush=True)
     print(f"bc {bc} sha256 {digest} device {device}", flush=True)
     if args.benchmark:
         from aloha_pp.dppo.benchmark import run_benchmark
